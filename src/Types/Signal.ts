@@ -28,6 +28,11 @@ type EncryptGroupMessageOpts = {
 	meId: string
 }
 
+type GetSenderKeyDistributionMessageOpts = {
+	group: string
+	meId: string
+}
+
 type PreKey = {
 	keyId: number
 	publicKey: Uint8Array
@@ -41,7 +46,7 @@ type E2ESession = {
 	registrationId: number
 	identityKey: Uint8Array
 	signedPreKey: SignedPreKey
-	preKey: PreKey
+	preKey?: PreKey
 }
 
 type E2ESessionOpts = {
@@ -63,4 +68,6 @@ export type SignalRepository = {
 	}>
 	injectE2ESession(opts: E2ESessionOpts): Promise<void>
 	jidToSignalProtocolAddress(jid: string): string
+	getSenderKeyDistributionMessage(opts: GetSenderKeyDistributionMessageOpts): Promise<Uint8Array>
+	hasSenderKey(opts: GetSenderKeyDistributionMessageOpts): Promise<boolean>
 }

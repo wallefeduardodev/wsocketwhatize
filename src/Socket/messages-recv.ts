@@ -42,6 +42,7 @@ import {
 	xmppSignedPreKey,
 	SERVER_ERROR_CODES
 } from '../Utils'
+import { extractE2ESessionFromRetryReceipt } from '../Utils/signal'
 import { makeMutex } from '../Utils/make-mutex'
 import {
 	areJidsSameUser,
@@ -603,34 +604,45 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		msgRetryCache.set(key, newValue)
 	}
 
-	const sendMessagesAgain = async (key: proto.IMessageKey, ids: string[], retryNode: BinaryNode) => {
-		// todo: implement a cache to store the last 256 sent messages (copy whatsmeow)
+	const sendMessagesAgain = async (key: proto.IMessageKey, ids: string[], retryNode: BinaryNode, receiptNode: BinaryNode) => {
 		const msgs = await Promise.all(ids.map(id => getMessage({ ...key, id })))
 		const remoteJid = key.remoteJid!
 		const participant = key.participant || remoteJid
-		// if it's the primary jid sending the request
-		// just re-send the message to everyone
-		// prevents the first message decryption failure
 		const sendToAll = !jidDecode(participant)?.device
-		//await assertSessions([participant], true)
 
 		if (isJidGroup(remoteJid)) {
 			await authState.keys.set({ 'sender-key-memory': { [remoteJid]: null } })
 		}
 
-		logger.debug({ participant, sendToAll }, 'forced new session for retry recp')
+		// Tenta injetar sessão a partir do bundle inline do retry receipt (PR #2507)
+		// Isso evita depender de busca no servidor, que falha para conexões novas
+		let injectedFromBundle = false
+		const bundle = extractE2ESessionFromRetryReceipt(receiptNode)
+		if (bundle) {
+			try {
+				await signalRepository.injectE2ESession({ jid: participant, session: bundle })
+				injectedFromBundle = true
+				logger.info({ participant }, 'retry: sessão injetada a partir do bundle inline do receipt')
+			} catch (err) {
+				logger.warn({ err, participant }, 'retry: falha ao injetar sessão do bundle, tentando servidor')
+			}
+		}
+
+		if (!injectedFromBundle) {
+			await assertSessions([participant], true)
+		}
+
+		logger.debug({ participant, sendToAll, injectedFromBundle }, 'sending message again for retry')
 
 		for (const [i, msg] of msgs.entries()) {
 			if (msg) {
 				updateSendMessageAgainCount(ids[i], participant)
-				const msgRelayOpts: MessageRelayOptions = { messageId: ids[i], isretry:true }				
-					msgRelayOpts.participant = {
-						jid: participant,
-						count: +retryNode.attrs.count					
-					
+				const msgRelayOpts: MessageRelayOptions = { messageId: ids[i], isretry: true }
+				msgRelayOpts.participant = {
+					jid: participant,
+					count: +retryNode.attrs.count
 				}
-
-				await relayMessage(key.remoteJid!, msg, msgRelayOpts,)
+				await relayMessage(key.remoteJid!, msg, msgRelayOpts)
 			} else {
 				logger.debug({ jid: key.remoteJid, id: ids[i] }, 'recv retry request, but message not available')
 			}
@@ -710,7 +722,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 							if (key.fromMe) {
 								try {
 									logger.debug({ attrs, key }, 'recv retry request')
-									await sendMessagesAgain(key, ids, retryNode!)
+									await sendMessagesAgain(key, ids, retryNode!, node)
 								} catch (error) {
 									logger.error({ key, ids, trace: error.stack }, 'error in sending message again')
 								}

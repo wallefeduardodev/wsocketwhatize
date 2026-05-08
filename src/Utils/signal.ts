@@ -192,3 +192,50 @@ export const getNextPreKeysNode = async (state: AuthenticationState, count: numb
 
 	return { update, node }
 }
+
+/**
+ * Extrai o bundle de sessão E2E embutido no retry receipt recebido.
+ * O remetente inclui seus pre-keys inline no receipt para que o destinatário
+ * possa estabelecer uma sessão 1-on-1 sem precisar buscar no servidor.
+ * Portado da PR #2507 do Baileys oficial.
+ */
+export const extractE2ESessionFromRetryReceipt = (receipt: BinaryNode) => {
+	const keysNode = getBinaryNodeChild(receipt, 'keys')
+	if (!keysNode) return null
+
+	const typeBuf = getBinaryNodeChildBuffer(keysNode, 'type')
+	if (!typeBuf || typeBuf.length !== 1 || typeBuf[0] !== KEY_BUNDLE_TYPE[0]) return null
+
+	const identity = getBinaryNodeChildBuffer(keysNode, 'identity')
+	const skey = getBinaryNodeChild(keysNode, 'skey')
+	if (!identity || identity.length !== 32 || !skey) return null
+
+	const registrationId = getBinaryNodeChildUInt(receipt, 'registration', 4)
+	if (typeof registrationId !== 'number' || !Number.isInteger(registrationId)) return null
+
+	const signedPubKey = getBinaryNodeChildBuffer(skey, 'value')
+	const signedSig = getBinaryNodeChildBuffer(skey, 'signature')
+	const signedKeyId = getBinaryNodeChildUInt(skey, 'id', 3)
+	if (!signedPubKey || signedPubKey.length !== 32 || !signedSig || typeof signedKeyId !== 'number') return null
+
+	const preKeyNode = getBinaryNodeChild(keysNode, 'key')
+	let preKey: { keyId: number; publicKey: Uint8Array } | undefined
+	if (preKeyNode) {
+		const preKeyPub = getBinaryNodeChildBuffer(preKeyNode, 'value')
+		const preKeyId = getBinaryNodeChildUInt(preKeyNode, 'id', 3)
+		if (preKeyPub && preKeyPub.length === 32 && typeof preKeyId === 'number') {
+			preKey = { keyId: preKeyId, publicKey: generateSignalPubKey(preKeyPub) }
+		}
+	}
+
+	return {
+		registrationId,
+		identityKey: generateSignalPubKey(identity),
+		signedPreKey: {
+			keyId: signedKeyId,
+			publicKey: generateSignalPubKey(signedPubKey),
+			signature: signedSig
+		},
+		preKey
+	}
+}
