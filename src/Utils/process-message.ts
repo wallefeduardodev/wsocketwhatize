@@ -14,7 +14,7 @@ import {
 } from '../Types'
 import { getContentType, normalizeMessageContent } from '../Utils/messages'
 import { areJidsSameUser, isJidBroadcast, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary'
-import { aesDecryptGCM, hmacSign } from './crypto'
+import { aesDecryptGCM, hkdf, hmacSign } from './crypto'
 import { toNumber } from './generics'
 import { downloadAndProcessHistorySyncNotification } from './history'
 import { ILogger } from './logger'
@@ -27,6 +27,7 @@ type ProcessMessageContext = {
 	ev: BaileysEventEmitter
 	logger?: ILogger
 	options: AxiosRequestConfig<{}>
+	getMessage?: (key: proto.IMessageKey) => Promise<proto.IMessage | undefined>
 }
 
 const REAL_MSG_STUB_TYPES = new Set([
@@ -145,7 +146,7 @@ export function decryptPollVote(
 
 const processMessage = async (
 	message: proto.IWebMessageInfo,
-	{ shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options }: ProcessMessageContext
+	{ shouldProcessHistoryMsg, placeholderResendCache, ev, creds, keyStore, logger, options, getMessage }: ProcessMessageContext
 ) => {
 	const meId = creds.me!.id
 	const { accountSettings } = creds
@@ -303,6 +304,71 @@ const processMessage = async (
 				key: content.reactionMessage?.key!
 			}
 		])
+	} else if (content?.secretEncryptedMessage && getMessage) {
+		const secretMsg = content.secretEncryptedMessage
+		// Only handle MESSAGE_EDIT (secretEncType = 2)
+		if (secretMsg.secretEncType === 2) {
+			const targetKey = secretMsg.targetMessageKey
+			const encPayload = secretMsg.encPayload
+			const encIv = secretMsg.encIv
+
+			if (!targetKey?.id || !encPayload || !encIv || encIv.length !== 12) {
+				logger?.warn({ id: message.key.id }, 'secretEncryptedMessage MESSAGE_EDIT: invalid structure, skipping')
+			} else {
+				try {
+					const origMsg = await getMessage(targetKey)
+					const messageSecret = origMsg?.messageContextInfo?.messageSecret
+
+					if (!messageSecret) {
+						logger?.warn({ targetKey }, 'secretEncryptedMessage MESSAGE_EDIT: original message not found or missing messageSecret')
+					} else {
+						// Editor is whoever sent this edit notification
+						const editorJid = jidNormalizedUser(message.participant || message.key.remoteJid!)
+						// Original sender: if targetKey.fromMe=true from editor's perspective, the editor sent the original
+						const origSenderJid = targetKey.fromMe ? editorJid : jidNormalizedUser(targetKey.remoteJid!)
+
+						// Info: msgId || origSenderJid || editorJid || "Message Edit" || 0x01
+						const infoBuffer = Buffer.concat([
+							Buffer.from(targetKey.id),
+							Buffer.from(origSenderJid),
+							Buffer.from(editorJid),
+							Buffer.from('Message Edit'),
+							Buffer.from([0x01])
+						])
+
+						const salt = Buffer.alloc(32, 0)
+						const key = await hkdf(Buffer.from(messageSecret), 32, { salt, info: infoBuffer })
+
+						const decrypted = aesDecryptGCM(
+							Buffer.from(encPayload),
+							key,
+							Buffer.from(encIv),
+							Buffer.alloc(0)
+						)
+
+						const editedInnerMsg = proto.Message.decode(decrypted)
+
+						ev.emit('messages.update', [
+							{
+								key: { ...message.key, id: targetKey.id },
+								update: {
+									message: {
+										editedMessage: {
+											message: editedInnerMsg
+										}
+									},
+									messageTimestamp: message.messageTimestamp
+								}
+							}
+						])
+
+						logger?.info({ targetKey, editorJid }, 'secretEncryptedMessage MESSAGE_EDIT: decrypted successfully')
+					}
+				} catch(err) {
+					logger?.warn({ err, id: message.key.id }, 'secretEncryptedMessage MESSAGE_EDIT: decryption failed')
+				}
+			}
+		}
 	} else if (message.messageStubType) {
 		const jid = message.key?.remoteJid!
 		//let actor = whatsappID (message.participant)
