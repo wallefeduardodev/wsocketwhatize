@@ -329,21 +329,24 @@ const processMessage = async (
 						// Original sender: if targetKey.fromMe=true from editor's perspective, the editor sent the original
 						const origSenderJid = targetKey.fromMe ? editorJid : jidNormalizedUser(targetKey.remoteJid!)
 
-						// Info: msgId || origSenderJid || editorJid || "Message Edit" || 0x01
-						const infoBuffer = Buffer.concat([
+						// sign = msgId || origSenderJid || editorJid || "Message Edit" || 0x01
+						const sign = Buffer.concat([
 							Buffer.from(targetKey.id),
 							Buffer.from(origSenderJid),
 							Buffer.from(editorJid),
 							Buffer.from('Message Edit'),
-							Buffer.from([0x01])
+							new Uint8Array([1])
 						])
 
-						const salt = Buffer.alloc(32, 0)
-						const key = await hkdf(Buffer.from(messageSecret), 32, { salt, info: infoBuffer })
+						// messageSecret may be base64 string (from JSON cache) or Uint8Array (live proto)
+						const secretBuf = typeof messageSecret === 'string' ? Buffer.from(messageSecret, 'base64') : Buffer.from(messageSecret as Uint8Array)
+						// Key derivation: HMAC-SHA256 twice (same pattern as poll vote decryption)
+						const key0 = hmacSign(secretBuf, new Uint8Array(32), 'sha256')
+						const decKey = hmacSign(sign, key0, 'sha256')
 
 						const decrypted = aesDecryptGCM(
 							Buffer.from(encPayload),
-							key,
+							decKey,
 							Buffer.from(encIv),
 							Buffer.alloc(0)
 						)
