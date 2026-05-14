@@ -306,8 +306,10 @@ const processMessage = async (
 		])
 	} else if (content?.secretEncryptedMessage && getMessage) {
 		const secretMsg = content.secretEncryptedMessage
-		// Only handle MESSAGE_EDIT (secretEncType = 2)
-		if (secretMsg.secretEncType === 2) {
+		// Handle MESSAGE_EDIT — secretEncType may be numeric 2 or string "MESSAGE_EDIT" depending on proto decoder version
+		const isMessageEdit = secretMsg.secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT
+			|| (secretMsg.secretEncType as any) === 'MESSAGE_EDIT'
+		if (isMessageEdit) {
 			const targetKey = secretMsg.targetMessageKey
 			const encPayload = secretMsg.encPayload
 			const encIv = secretMsg.encIv
